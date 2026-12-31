@@ -5,14 +5,16 @@
       GET  /api/kids              -> the names a kid can pick (KIDS, comma-separated)
       POST /api/attempts          -> a test was started or finished
   For parents:
-      GET  /kids-results/         -> every attempt, per kid
+      GET  /kids-results/         -> every attempt and the slowest facts, per kid
+      GET  /kids-results/attempt  -> one attempt, question by question (?id=)
 
 The reverse proxy in front must send ONLY /api/* here from the address the kids
 use, and publish /kids-results/ somewhere else (another port, or behind a
 sign-in), so the kids' side never shows the results. Data: one SQLite file (DB_PATH).
 """
-import html, json, os, re, sqlite3, threading
+import html, json, os, re, sqlite3, statistics, threading
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KIDS = [k.strip() for k in os.environ.get("KIDS", "").split(",") if k.strip()]
@@ -118,6 +120,12 @@ th{font-size:.78rem;color:var(--muted);font-weight:600}
 .pill.no{border-color:var(--miss);color:var(--miss)}
 ul.facts{list-style:none;padding:0;margin:0;display:flex;flex-wrap:wrap;gap:.4rem}
 ul.facts li{background:var(--bg);border-radius:.6rem;padding:.3rem .6rem;font-variant-numeric:tabular-nums;font-size:.92rem}
+ul.facts small{color:var(--muted)}
+.grid{display:grid;grid-template-columns:repeat(13,minmax(2.2rem,1fr));gap:2px;font-size:.74rem;text-align:center;font-variant-numeric:tabular-nums;max-width:46rem}
+.grid div{padding:.4rem 0;border-radius:3px}.grid .h{font-weight:700;color:var(--muted)}.grid .none{background:var(--bg);color:var(--muted)}
+.grid .x{outline:2px solid var(--miss);outline-offset:-2px;font-weight:700}
+.key{font-size:.85rem;color:var(--muted);margin:.5rem 0 0}.key i{display:inline-block;width:.9rem;height:.9rem;border-radius:3px;vertical-align:-2px;margin:0 .3rem 0 .8rem}
+.key i.x{outline:2px solid var(--miss);outline-offset:-2px}.miss{color:var(--miss);font-weight:700}
 """
 
 PAGE_JS = """
@@ -128,12 +136,76 @@ document.querySelectorAll('time[datetime]').forEach(function(t){
 """
 
 
+def secs(ms):
+    return f"{ms / 1000:.1f}"
+
+
+def time_grid(cells, hi):
+    """A 12 x 12 chart. cells: (a, b) -> (seconds text, ms, missed). Slower = darker."""
+    out = ['<div class="scroll"><div class="grid"><div class="h">×</div>'] + [f'<div class="h">{b}</div>' for b in range(1, 13)]
+    for a in range(1, 13):
+        out.append(f'<div class="h">{a}</div>')
+        for b in range(1, 13):
+            cell = cells.get((a, b))
+            if not cell:
+                out.append(f'<div class="none" title="{a} × {b}: not asked">·</div>')
+                continue
+            text, ms, missed = cell
+            depth = round(min(1, ms / hi) * 60) if hi else 0
+            out.append(f'<div class="{"x" if missed else ""}" title="{a} × {b} = {a * b}: {text} s{", missed" if missed else ""}" '
+                       f'style="background:color-mix(in srgb,var(--accent) {depth}%,var(--bg))">{text}</div>')
+    out.append('</div></div><p class="key">Seconds per fact.<i style="background:color-mix(in srgb,var(--accent) 8%,var(--bg))"></i>fast'
+               '<i style="background:color-mix(in srgb,var(--accent) 60%,var(--bg))"></i>slow<i class="x"></i>missed</p>')
+    return "".join(out)
+
+
+def page(title, body):
+    return "".join(['<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">',
+                    f'<meta name="viewport" content="width=device-width, initial-scale=1"><title>{html.escape(title)}</title>',
+                    f"<style>{PAGE_CSS}</style></head><body><main>", body, f"<script>{PAGE_JS}</script></main></body></html>"])
+
+
+def attempt_page(attempt_id):
+    """One attempt, question by question. None if there is no such attempt."""
+    if not re.fullmatch(r"[A-Za-z0-9-]{8,40}", attempt_id or ""):
+        return None
+    with db() as con:
+        r = con.execute("SELECT * FROM attempts WHERE id=?", (attempt_id,)).fetchone()
+    if not r:
+        return None
+    kind = "full test" if r["mode"] == "full" else "practice round"
+    title = f'{r["kid"]}: {TESTS.get(r["test"], r["test"])}, {kind}'
+    out = ['<p><a href="/kids-results/">‹ All results</a></p>', f"<h1>{html.escape(title)}</h1>"]
+    if not r["finished_at"]:
+        out.append(f'<p class="muted">Started {when(r["started_at"])} and not finished, so there is nothing to show.</p>')
+        return page(title, "".join(out))
+    facts = json.loads(r["facts"] or "[]")
+    out.append(f'<p class="muted">Finished {when(r["finished_at"])}</p><section><div class="stats">')
+    stats = [(f'{r["correct"]}/{r["total"]}', "correct"), (clock(r["ms"]), "total time"), (secs(r["ms"] / r["total"]) + " s", "average per fact")]
+    if facts:
+        times = [f["ms"] for f in facts]
+        stats += [(secs(statistics.median(times)) + " s", "median per fact"), (secs(max(times)) + " s", "slowest fact")]
+    out.append("".join(f'<div class="stat"><b>{html.escape(v)}</b><span>{l}</span></div>' for v, l in stats) + "</div></section>")
+    if not facts:
+        out.append('<section><p class="muted">This test was taken before per-question times were recorded.</p></section>')
+        return page(title, "".join(out))
+    cells = {(f["a"], f["b"]): (secs(f["ms"]), f["ms"], f["given"] != f["a"] * f["b"]) for f in facts}
+    out.append("<section><h2>Time on each fact</h2>" + time_grid(cells, max(times)) + "</section>")
+    out.append('<section><h2>Every question, slowest first</h2><p class="muted">Time counts every visit to the question, '
+               'including going back to fix it.</p><div class="scroll"><table><thead><tr><th>Time</th><th>Fact</th>'
+               "<th>Answer</th><th>Typed</th><th>Result</th><th>Asked</th></tr></thead><tbody>")
+    for n, f in sorted(enumerate(facts, 1), key=lambda nf: -nf[1]["ms"]):
+        right = f["given"] == f["a"] * f["b"]
+        out.append(f'<tr><td><b>{secs(f["ms"])} s</b></td><td>{f["a"]} × {f["b"]}</td><td>{f["a"] * f["b"]}</td><td>{f["given"]}</td>'
+                   f'<td>{"✓ Correct" if right else "<span class=miss>✕ Missed</span>"}</td><td>#{n}</td></tr>')
+    out.append("</tbody></table></div></section>")
+    return page(title, "".join(out))
+
+
 def results_page():
     with db() as con:
         rows = con.execute("SELECT * FROM attempts ORDER BY COALESCE(finished_at, started_at) DESC").fetchall()
-    out = ['<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">',
-           '<meta name="viewport" content="width=device-width, initial-scale=1"><title>Kids\' results</title>',
-           f"<style>{PAGE_CSS}</style></head><body><main>",
+    out = [
            "<h1>Kids' results</h1>",
            '<p class="muted">Every attempt at the practice tests. '
            'A kid picks their own name on the test, so a name is only as reliable as that tap.</p>']
@@ -169,7 +241,24 @@ def results_page():
             out += [f"<li><b>{a} × {b}</b> = {a * b} · missed {n}×</li>" for (a, b), n in top]
             out.append("</ul>")
 
-        out.append('<h3>Attempts</h3><div class="scroll"><table><thead><tr><th>When</th><th>Test</th><th>Kind</th>'
+        # How long each fact usually takes: the median over every finished attempt that timed it.
+        times, misses = {}, {}
+        for r in mine:
+            for f in json.loads(r["facts"] or "[]") if r["finished_at"] else []:
+                times.setdefault((f["a"], f["b"]), []).append(f["ms"])
+                if f["given"] != f["a"] * f["b"]:
+                    misses[(f["a"], f["b"])] = misses.get((f["a"], f["b"]), 0) + 1
+        if times:
+            usual = {k: statistics.median(v) for k, v in times.items()}
+            slowest = sorted(usual.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+            out.append("<h3>Slowest facts (usual time, over every test and practice round)</h3><ul class=\"facts\">")
+            for (a, b), ms in slowest:
+                n, m = len(times[(a, b)]), misses.get((a, b), 0)
+                out.append(f"<li><b>{a} × {b}</b> · {secs(ms)} s <small>asked {n}×{f', missed {m}×' if m else ''}</small></li>")
+            out.append("</ul><h3>Usual time on every fact</h3>")
+            out.append(time_grid({k: (secs(ms), ms, k in misses) for k, ms in usual.items()}, max(usual.values())))
+
+        out.append('<h3>Attempts (open one to see each question)</h3><div class="scroll"><table><thead><tr><th>When</th><th>Test</th><th>Kind</th>'
                    "<th>Score</th><th>Percent</th><th>Time</th><th>Per fact</th><th>Missed</th></tr></thead><tbody>")
         for r in mine[:200]:
             kind = "Full test" if r["mode"] == "full" else "Practice"
@@ -182,12 +271,12 @@ def results_page():
             wrong_text = ", ".join(f'{f["a"]}×{f["b"]}' for f in wrong[:10]) + (f" +{len(wrong) - 10} more" if len(wrong) > 10 else "")
             if not facts and r["correct"] < r["total"]:
                 wrong_text = "(not recorded)"
-            out.append(f'<tr><td>{when(r["finished_at"])}</td><td>{html.escape(TESTS.get(r["test"], r["test"]))}</td><td>{kind}</td>'
+            link = f'<a href="/kids-results/attempt?id={r["id"]}" title="Each question">{when(r["finished_at"])} ›</a>'
+            out.append(f'<tr><td>{link if facts else when(r["finished_at"])}</td><td>{html.escape(TESTS.get(r["test"], r["test"]))}</td><td>{kind}</td>'
                        f'<td>{r["correct"]}/{r["total"]}</td><td>{r["correct"] * 100 // r["total"]}%</td><td>{clock(r["ms"])}</td>'
                        f'<td>{r["ms"] / r["total"] / 1000:.1f} s</td><td>{html.escape(wrong_text)}</td></tr>')
         out.append("</tbody></table></div></section>")
-    out.append(f"<script>{PAGE_JS}</script></main></body></html>")
-    return "".join(out)
+    return page("Kids' results", "".join(out))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -204,13 +293,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
+        url = urlsplit(self.path)
+        path = url.path
         if path == "/api/kids":
             self.reply(200, {"kids": KIDS})
         elif path == "/kids-results":
             self.send_response(301); self.send_header("Location", "/kids-results/"); self.end_headers()
         elif path == "/kids-results/":
             self.reply(200, results_page(), "text/html")
+        elif path == "/kids-results/attempt":
+            body = attempt_page((parse_qs(url.query).get("id") or [""])[0])
+            self.reply(200, body, "text/html") if body else self.reply(404, "No such attempt.", "text/plain")
         else:
             self.reply(404, {"error": "not found"})
 

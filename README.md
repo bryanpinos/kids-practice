@@ -43,7 +43,8 @@ can see how often each kid practiced and how it went.
 - Kids open `http://<your computer>:8080`. The start screen asks "Who is practicing?" and
   remembers the answer on that device.
 - Parents open `http://<your computer>:8081`: per kid, the tests started, finished and
-  abandoned, the best and latest scores, the facts missed most, and every attempt.
+  abandoned, the best and latest scores, the facts missed most, the facts that usually take
+  longest, and every attempt. Open an attempt to see the time on each question.
 - Results are stored in `data/results.db` (SQLite). Back that file up if you care about it.
 - If a device is offline, attempts wait on it and are sent the next time the page is opened.
 
