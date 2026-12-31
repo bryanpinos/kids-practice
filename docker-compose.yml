@@ -1,0 +1,23 @@
+# Kids' site on http://<this computer>:8080, parents' results on http://<this computer>:8081
+services:
+  web:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./site:/srv:ro
+
+  api:
+    image: python:3.12-alpine
+    restart: unless-stopped
+    command: ["python", "-u", "/app/server.py"]
+    environment:
+      # The names the kids pick from on the start screen. First names only.
+      KIDS: "Alex,Sam"
+      DB_PATH: /data/results.db
+    volumes:
+      - ./api:/app:ro
+      - ./data:/data

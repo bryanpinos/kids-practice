@@ -1,0 +1,18 @@
+# The kids' side: the pages, plus the two calls the pages make to the results service.
+:8080 {
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+	handle {
+		root * /srv
+		file_server
+	}
+}
+
+# The parents' side, on its own port so the kids' address never shows the results.
+:8081 {
+	redir / /kids-results/
+	handle /kids-results* {
+		reverse_proxy api:8000
+	}
+}
